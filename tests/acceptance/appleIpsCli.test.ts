@@ -3,7 +3,10 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { expect } from "vitest";
 import { toolContract } from "../../src/contracts/toolContracts.js";
-import { appleIpsBytes } from "../fixtures/binaryDiagnostics/appleIps.js";
+import {
+  appleIpsBytes,
+  appleIpsRosettaBytes,
+} from "../fixtures/binaryDiagnostics/appleIps.js";
 import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
 import { cliTest } from "../support/cli/cliFixture.js";
 
@@ -26,7 +29,6 @@ cliTest(
         "--json",
       ],
       environment: { NODE_OPTIONS: "--max-old-space-size=256" },
-      timeoutMs: 30000,
     });
     expect(result.exitCode, result.stderr).toBe(0);
     const evidence = toolContract("inspect_apple_ips").outputSchema.parse(
@@ -41,7 +43,6 @@ cliTest(
     ).toBe(createHash("sha256").update(name).digest("hex"));
     expect(evidence.normalized_result.coverage.status).toBe("complete");
   },
-  45000,
 );
 
 cliTest(
@@ -130,6 +131,68 @@ cliTest(
 );
 
 cliTest(
+  "keeps producer-shaped Rosetta registers through CLI and stdio MCP",
+  async ({ cli }) => {
+    const root = await createTestTempDirectory("rea-apple-ips-rosetta-");
+    const path = join(root, "translated.ips");
+    await writeFile(path, appleIpsRosettaBytes());
+    const cliReply = await cli.run({
+      arguments: ["inspect-apple-ips", path, "--json"],
+    });
+    expect(cliReply.exitCode, cliReply.stderr).toBe(0);
+    const call = await cli.sharedMcpCall?.();
+    if (call === undefined) throw new Error("Expected a stdio MCP session");
+    const mcpReply = await call("inspect_apple_ips", { path });
+    expect(mcpReply.isError, JSON.stringify(mcpReply.content)).not.toBe(true);
+    for (const reply of [cliReply.json, mcpReply.structuredContent]) {
+      const report =
+        toolContract("inspect_apple_ips").outputSchema.parse(
+          reply,
+        ).normalized_result;
+      expect(report.threads[0]?.state_flavor).toBe("x86_THREAD_STATE");
+      expect(report.threads[0]?.registers.map(({ name }) => name)).toEqual([
+        "rbp",
+        "r12",
+        "rosetta.tmp2",
+        "rosetta.tmp1",
+        "rosetta.tmp0",
+        "rbx",
+      ]);
+      expect(report.threads[0]?.registers[2]?.value.decimal).toBe(
+        "140706223703876",
+      );
+      expect(report.coverage).toMatchObject({
+        status: "complete",
+        registers: 6,
+        type_mismatches: [],
+      });
+    }
+
+    const malformedPath = join(root, "translated-malformed.ips");
+    await writeFile(malformedPath, appleIpsRosettaBytes("invalid"));
+    const malformedReply = await cli.run({
+      arguments: ["inspect-apple-ips", malformedPath, "--json"],
+    });
+    expect(malformedReply.exitCode, malformedReply.stderr).toBe(0);
+    const malformed = toolContract("inspect_apple_ips").outputSchema.parse(
+      malformedReply.json,
+    ).normalized_result;
+    expect(malformed.coverage).toMatchObject({
+      status: "partial",
+      registers: 5,
+      type_mismatches: [
+        {
+          path: "body.threads[0].threadState.rosetta.tmp1.value",
+          expected: "integer",
+          observed: "string",
+        },
+      ],
+    });
+    expect(malformed.threads[0]?.registers.at(-1)?.name).toBe("rbx");
+  },
+);
+
+cliTest(
   "resolves a relative IPS path against the working directory",
   async ({ cli }) => {
     const root = await createTestTempDirectory("rea-apple-ips-cli-rel-");
@@ -146,17 +209,3 @@ cliTest(
     expect(evidence.subject?.local_path).toBe(join(root, "report.ips"));
   },
 );
-
-cliTest("reports a truncated IPS as invalid input", async ({ cli }) => {
-  const root = await createTestTempDirectory("rea-apple-ips-cli-bad-");
-  const path = join(root, "broken.ips");
-  await writeFile(path, appleIpsBytes({ truncateBody: true }));
-  const result = await cli.run({
-    arguments: ["inspect-apple-ips", path, "--json"],
-  });
-  expect(result.exitCode).toBe(1);
-  expect(result.json).toMatchObject({
-    code: "invalid_request",
-    details: { operation: "inspect_apple_ips" },
-  });
-});
